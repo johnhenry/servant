@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project will adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once it reaches 1.0.0.
 
+## Unreleased
+
+### Fixed
+
+- A WebSocket upgrade whose URL cannot be parsed, or a WebSocket protocol
+  error, is now reported as an `error` event instead of ending the process.
+- A route handler or `fetch` listener that produces something other than a
+  usable `Response` (including `Response.error()` or an already-read body) now
+  gets the client a `500` instead of ending the process.
+- A `{ handleEvent }` object `fetch` listener, or any `websocket` listener,
+  that throws or rejects no longer ends the process. The request gets an error
+  response; the socket is closed with code `1011`.
+- `start()` now rejects when the server cannot listen (e.g. `EADDRINUSE`)
+  instead of ending the process.
+- `start()`'s `url` brackets IPv6 addresses (`http://[::1]:port/`).
+- `stop()` now closes open WebSockets (code `1001`, disconnected after one
+  second) instead of waiting on them indefinitely.
+- README: `use()` does not run for WebSocket upgrades; removed the mention of
+  a `urlpattern-polyfill` fallback.
+
+### Changed
+
+- `toWebRequest()` now comes from `@johnhenry/webwire` instead of
+  `@johnhenry/leserve@0.0.0`. One visible difference: on an HTTPS server,
+  `request.url` now starts with `https:`.
+- `theres-waldo` is no longer a runtime dependency (the demo no longer uses
+  it), and `leserve` is only a development dependency.
+
 ## 0.3.0 (2026-09-27)
 
 ### Fixed

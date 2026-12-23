@@ -2,7 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import { WebSocketServer } from "ws";
 import { Readable, pipeline } from "node:stream";
-import { toWebRequest } from "@johnhenry/leserve/node-request";
+import { toWebRequest } from "@johnhenry/webwire/to-web-request";
 import { URLPatternImpl } from "./urlpattern.mjs";
 
 // A real EventTarget, not an EventEmitter wearing addEventListener/
@@ -116,47 +116,78 @@ class WebSocketEvent extends Event {
 // does *not* propagate a synchronously-thrown listener exception to its
 // caller the way EventEmitter#emit does -- it reports it on the next tick
 // instead (confirmed directly: a throwing listener crashes the process one
-// tick later, dispatchEvent() itself returns normally). Without this
-// wrapper, a throwing fetch handler would crash the whole server instead
-// of producing a clean 500 the way it always has. Only "fetch" listeners
-// are wrapped -- addEventListener/removeEventListener are the real,
-// unmodified EventTarget methods for every other event name.
-const fetchListenerWrappers = new WeakMap();
+// tick later, dispatchEvent() itself returns normally). Without a wrapper,
+// a throwing fetch handler would crash the whole server instead of
+// producing a clean 500 the way it always has, and a throwing websocket
+// handler would take the server down with it. "fetch" and "websocket"
+// listeners (functions and `{ handleEvent }` objects alike) are wrapped --
+// addEventListener/removeEventListener are the real, unmodified
+// EventTarget methods for every other event name.
+const reportError = (error) => {
+  target.dispatchEvent(new ErrorEvent("error", { error, message: error?.message }));
+};
+
+const onListenerError = {
+  fetch: (fetchEvent, error) => {
+    fetchEvent.reportError(error);
+  },
+  websocket: (event, error) => {
+    reportError(error);
+    event.socket?.close(1011, "Internal Server Error");
+  },
+};
+
+const listenerWrappers = {
+  fetch: new WeakMap(),
+  websocket: new WeakMap(),
+};
+
+const isListener = (handler) =>
+  typeof handler === "function" ||
+  (typeof handler === "object" && handler !== null);
+
+const wrapListener = (type, handler) => {
+  const wrappers = listenerWrappers[type];
+  if (!wrappers.has(handler)) {
+    wrappers.set(handler, function (event) {
+      try {
+        const result =
+          typeof handler === "function"
+            ? handler.call(this, event)
+            : handler.handleEvent(event);
+        // An async listener's body up to its first `await` still runs
+        // synchronously here (so a synchronous throw before any `await`
+        // is still caught below), but everything after that first
+        // `await` -- including a respondWith() call -- only happens once
+        // this returned promise settles. For "fetch", register it so
+        // settle() (called from start()'s dispatch site, after
+        // dispatchEvent() returns) waits for it before checking whether
+        // respondWith() was called.
+        if (result && typeof result.then === "function") {
+          const handled = result.then(undefined, (error) => {
+            onListenerError[type](event, error);
+          });
+          if (type === "fetch") event.waitFor(handled);
+        }
+      } catch (error) {
+        onListenerError[type](event, error);
+      }
+    });
+  }
+  return wrappers.get(handler);
+};
 
 const addEventListener = (event, handler, options) => {
-  if (event === "fetch" && typeof handler === "function") {
-    if (!fetchListenerWrappers.has(handler)) {
-      fetchListenerWrappers.set(handler, (fetchEvent) => {
-        try {
-          const result = handler(fetchEvent);
-          // An async listener's body up to its first `await` still runs
-          // synchronously here (so a synchronous throw before any `await`
-          // is still caught above), but everything after that first
-          // `await` -- including a respondWith() call -- only happens once
-          // this returned promise settles. Register it so settle() (called
-          // from start()'s dispatch site, after dispatchEvent() returns)
-          // waits for it before checking whether respondWith() was called.
-          if (result && typeof result.then === "function") {
-            fetchEvent.waitFor(
-              result.catch((error) => {
-                fetchEvent.reportError(error);
-              })
-            );
-          }
-        } catch (error) {
-          fetchEvent.reportError(error);
-        }
-      });
-    }
-    target.addEventListener(event, fetchListenerWrappers.get(handler), options);
+  if (Object.hasOwn(listenerWrappers, event) && isListener(handler)) {
+    target.addEventListener(event, wrapListener(event, handler), options);
     return;
   }
   target.addEventListener(event, handler, options);
 };
 
 const removeEventListener = (event, handler, options) => {
-  if (event === "fetch" && fetchListenerWrappers.has(handler)) {
-    target.removeEventListener(event, fetchListenerWrappers.get(handler), options);
+  if (Object.hasOwn(listenerWrappers, event) && listenerWrappers[event].has(handler)) {
+    target.removeEventListener(event, listenerWrappers[event].get(handler), options);
     return;
   }
   target.removeEventListener(event, handler, options);
@@ -176,6 +207,23 @@ const middlewares = [];
 const routes = [];
 
 const servers = [];
+/** @type {WeakMap<http.Server, WebSocketServer>} */
+const webSocketServers = new WeakMap();
+// How long stop() waits for WebSocket peers to answer the closing handshake
+// before dropping their connections.
+const WEBSOCKET_CLOSE_TIMEOUT = 1000;
+
+// The write phase reads `.status`, `.headers` and `.body`. Checked by shape
+// rather than `instanceof` so a Response from another implementation (for
+// example the `undici` package's own) keeps working.
+const assertResponse = (response) => {
+  if (
+    !Number.isInteger(response?.status) ||
+    typeof response.headers?.[Symbol.iterator] !== "function"
+  ) {
+    throw new TypeError("Handler did not produce a Response");
+  }
+};
 
 const start = async (options) => {
   const handler = async (req, res) => {
@@ -244,12 +292,13 @@ const start = async (options) => {
       if (!response) {
         response = new Response("Not Found", { status: 404 });
       }
+      assertResponse(response);
     } catch (error) {
-      target.dispatchEvent(new ErrorEvent("error", { error, message: error?.message }));
+      reportError(error);
       // Prefer a tagged status from the error (e.g. the 400 thrown by
-      // `toWebRequest()` for a malformed URL, or a 413 thrown by
-      // `body.mjs`'s `json()`/`text()` for an oversized payload) so those
-      // don't get flattened into a generic 500.
+      // `toWebRequest()` for a malformed URL, or a 413 a handler throws
+      // for an oversized payload) so those don't get flattened into a
+      // generic 500.
       const status =
         Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
           ? error.status
@@ -260,6 +309,22 @@ const start = async (options) => {
       );
     }
 
+    // Writing can fail too (e.g. a `Response.error()`, or a body that was
+    // already read), and nothing above this function would catch it.
+    try {
+      send(res, response);
+    } catch (error) {
+      reportError(error);
+      if (res.headersSent) {
+        res.destroy();
+      } else {
+        res.writeHead(500);
+        res.end("Internal Server Error");
+      }
+    }
+  };
+
+  const send = (res, response) => {
     // `Headers` iteration yields one [name, value] pair per occurrence for
     // headers that aren't combined (notably `Set-Cookie`, which the Fetch
     // spec deliberately keeps distinct instead of comma-joining). Passing
@@ -279,16 +344,22 @@ const start = async (options) => {
     for (const [key, values] of headersByName) {
       headObject[key] = values.length === 1 ? values[0] : values;
     }
+    // Taken before writeHead(): this throws for a body that is locked or
+    // already read, while a 500 can still be sent instead.
+    const stream =
+      response.body instanceof ReadableStream
+        ? Readable.fromWeb(response.body)
+        : null;
     res.writeHead(response.status, headObject);
 
-    if (response.body instanceof ReadableStream) {
+    if (stream) {
       // `.pipe()` does not forward source errors to the destination — if
       // the stream errors mid-response, the unhandled 'error' event on the
       // Readable crashes the whole process. `pipeline()` wires up error
       // propagation and destroys both sides for us.
-      pipeline(Readable.fromWeb(response.body), res, (err) => {
+      pipeline(stream, res, (err) => {
         if (err) {
-          target.dispatchEvent(new ErrorEvent("error", { error: err, message: err.message }));
+          reportError(err);
           res.destroy(err);
         }
       });
@@ -304,10 +375,20 @@ const start = async (options) => {
   const wss = new WebSocketServer({ server });
 
   wss.on("connection", (ws, req) => {
+    // `ws` emits "error" for protocol violations (an invalid frame, say);
+    // with no listener that is an uncaught exception.
+    ws.on("error", reportError);
     // Same conversion the main request handler uses -- gives listeners a
     // real Request (`.headers.get("origin")`, `.url`, etc.) instead of the
     // raw Node IncomingMessage, consistent with every other event here.
-    const request = toWebRequest(req, { attachRaw: true });
+    let request;
+    try {
+      request = toWebRequest(req, { attachRaw: true });
+    } catch (error) {
+      reportError(error);
+      ws.close(1008, "Bad Request");
+      return;
+    }
     target.dispatchEvent(new WebSocketEvent(ws, request));
   });
 
@@ -320,10 +401,21 @@ const start = async (options) => {
   // explicit opt-in. See https://github.com/johnhenry/servant/issues/6.
   const hostname = options.hostname ?? "localhost";
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    // `ws` re-emits the HTTP server's "error" on the WebSocketServer, where
+    // having no listener is an uncaught exception. Before the server is
+    // listening, an error (EADDRINUSE, EACCES, ...) rejects start(); after
+    // that it is reported as an "error" event.
+    let listening = false;
+    wss.on("error", (error) => {
+      if (listening) reportError(error);
+      else reject(error);
+    });
     server.listen(options.port, hostname, () => {
+      listening = true;
       const index = servers.length;
       servers.push(server);
+      webSocketServers.set(server, wss);
       // Read back what was actually bound (e.g. `"localhost"` resolves to
       // `127.0.0.1` or `::1`) rather than just echoing the requested
       // `hostname` -- same reasoning as `actualPort` below: a caller that
@@ -336,7 +428,10 @@ const start = async (options) => {
         index,
         port: actualPort,
         hostname: actualHostname,
-        url: `http${options.https ? "s" : ""}://${actualHostname}:${actualPort}/`,
+        // An IPv6 address has to be bracketed inside a URL.
+        url: `http${options.https ? "s" : ""}://${
+          actualHostname.includes(":") ? `[${actualHostname}]` : actualHostname
+        }:${actualPort}/`,
       });
     });
   });
@@ -355,7 +450,15 @@ const stop = (indexOrServer) => {
   const server = servers[index];
   return new Promise((resolve) => {
     if (server?.listening) {
+      // server.close() waits for every connection to end, and an open
+      // WebSocket never does on its own.
+      const sockets = webSocketServers.get(server)?.clients ?? [];
+      for (const socket of sockets) socket.close(1001, "Server stopping");
+      const timer = setTimeout(() => {
+        for (const socket of sockets) socket.terminate();
+      }, WEBSOCKET_CLOSE_TIMEOUT);
       server.close(() => {
+        clearTimeout(timer);
         target.dispatchEvent(new StopEvent(index));
         delete servers[index];
         resolve();

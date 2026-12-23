@@ -61,6 +61,12 @@ standard subclass), not a plain object:
 | error     | A real `ErrorEvent` — `.message`, `.error` (the original thrown value)   |
 | websocket | An `Event` with `.socket` (the `ws` library socket)                     |
 
+A `fetch` or `websocket` listener may be a function or a `{ handleEvent }`
+object, sync or async. If it throws or rejects, an `error` event is
+dispatched and the server keeps running: a `fetch` request gets an error
+response, and a WebSocket is closed with code `1011`. Protocol errors from
+`ws` on a connected socket are reported as `error` events too.
+
 `emit(name, detail)` dispatches a real `CustomEvent`; listeners read the
 payload via `event.detail`.
 
@@ -74,7 +80,10 @@ Promise that resolves to `{ index, port, hostname, url }`:
   OS-assigned ephemeral port).
 - `hostname` — the actual bound address (from `server.address()`), not
   merely an echo of `options.hostname`.
-- `url` — `${port}`/`${hostname}` pre-formatted as `http(s)://hostname:port/`.
+- `url` — `hostname` and `port` pre-formatted as `http(s)://hostname:port/`,
+  with an IPv6 address in brackets (`http://[::1]:3000/`).
+
+The Promise rejects if the server cannot listen (for example `EADDRINUSE`).
 
 ```typescript
 type ServerOptions = {
@@ -93,11 +102,16 @@ type ServerOptions = {
 ### `stop(server)`
 
 Stops the server started with the given `start()`-resolved value (or, for
-backwards compatibility, its bare `index`).
+backwards compatibility, its bare `index`). Open WebSockets are closed with
+code `1001`, and any peer that has not completed the close after one second
+is disconnected. In-flight HTTP responses are waited for, so a stream that
+never ends (such as an open Server-Sent Events response) keeps `stop()`
+pending.
 
 ### `use(middleware)`
 
-Registers a middleware, run in registration order before routing/dispatch.
+Registers a middleware, run in registration order before routing/dispatch of
+HTTP requests (it does not run for WebSocket upgrades).
 Both `use` and `route` (below) take the same `(request, ctx)` shape — `ctx`
 is `{ params, state, remoteAddress, raw }` (`state` is a fresh `Map` per
 request, for passing data between middlewares/handlers; `params` is `{}`
@@ -114,7 +128,7 @@ use(async (req, ctx) => {
 
 Registers a route. `path` is compiled with
 [`URLPattern`](https://developer.mozilla.org/en-US/docs/Web/API/URLPattern)
-(via `urlpattern-polyfill` where the runtime has no native global) --
+(the native global) --
 segments prefixed with `:` are captured into `ctx.params`:
 
 ```javascript
@@ -122,6 +136,9 @@ route("GET", "/hello/:name", async (req, ctx) => {
   return new Response(`Hello, ${ctx.params.name}!`, { status: 200 });
 });
 ```
+
+A route handler or `fetch` listener that produces something other than a
+`Response` gets the client a `500` and dispatches an `error` event.
 
 ### `emit(name, detail)`
 
@@ -178,8 +195,8 @@ minimal Node HTTP framework.
 
 - **Dispatch is total, synchronous-in-order, and nothing is dropped or
   duplicated by the framework itself.** `start()` runs every registered
-  `use()` middleware in registration order, then routing, for every request
-  that reaches the process — there is no framework-level condition under
+  `use()` middleware in registration order, then routing, for every HTTP
+  request that reaches the process — there is no framework-level condition under
   which a request silently disappears or reaches a handler twice.
 - **Only errors carrying an explicit, valid 400–599 `.status` are ever
   reflected to the client as `error.message`.** Any other thrown error —
@@ -190,7 +207,7 @@ minimal Node HTTP framework.
   client's `Origin` header, via `event.request`** — `WebSocketEvent`
   carries both `.socket` (the raw `ws` connection) and `.request` (the
   handshake converted to a real `Request` through the same `toWebRequest()`
-  every other event uses), so an origin check is always possible even
+  HTTP requests use), so an origin check is always possible even
   though servant doesn't perform one for you.
 - **`start()` binds loopback only (`"localhost"`) by default, not every
   interface.** A `servant` server is not reachable from the LAN unless you
@@ -200,13 +217,16 @@ minimal Node HTTP framework.
 **What is still yours:**
 
 - **No authentication or authorization.** `start()`/`use()`/`route()`
-  dispatch every request that reaches the process to your middleware/handler
-  chain. Access control, session/cookie validation, and API-key checks are
-  entirely your responsibility to add via `use()`.
+  dispatch every HTTP request that reaches the process to your
+  middleware/handler chain. Access control, session/cookie validation, and
+  API-key checks are entirely your responsibility to add via `use()`.
+- **`use()` middleware does not run for WebSocket upgrades.** A handshake goes
+  straight to your `"websocket"` listener, on any path, so anything you
+  enforce in `use()` has to be checked again there, using `event.request`.
 - **`request.url` is built from the client-supplied `Host` header,
   unvalidated.** Both `controls.mjs`'s own routing
   (`new URL(req.url, \`http://${req.headers.host}\`)`) and the shared
-  `toWebRequest()` it depends on (`@johnhenry/leserve/node-request`)
+  `toWebRequest()` it depends on (`@johnhenry/webwire/to-web-request`)
   construct the request's URL/origin straight from `req.headers.host`,
   falling back to `"localhost"` only if the header is absent entirely —
   there is no allowlist or validation otherwise. A client can send any
@@ -240,15 +260,16 @@ servant isn't a standalone server from scratch — it's a real, load-bearing
 consumer of one sibling package's request-conversion utility, and otherwise
 deliberately shares nothing with the rest of the family.
 
-- **[`@johnhenry/leserve`](https://github.com/johnhenry/leserve)** —
-  `leserve/node-request`'s `toWebRequest()` (the Node `IncomingMessage` →
+- **[`@johnhenry/webwire`](https://github.com/johnhenry/webwire)** —
+  `webwire/to-web-request`'s `toWebRequest()` (the Node `IncomingMessage` →
   Web `Request` conversion) is a real, non-optional `dependency` here, not
   a `file:` path or a peer dependency: servant genuinely can't function
-  without it. This is the *only* thing servant shares with `leserve` —
+  without it. This is the *only* sibling code servant uses at runtime —
   servant owns its own `http`/`https` server loop, its own
   `WebSocketServer` wiring, and its own middleware/route arrays, and
   doesn't interoperate with `leserve`'s (or any other family member's)
-  `serve()`. servant was itself extracted from `leserve`'s
+  `serve()`. servant was itself extracted from
+  [`@johnhenry/leserve`](https://github.com/johnhenry/leserve)'s
   `controls.mjs`/`event.mjs` — see [`CHANGELOG.md`](./CHANGELOG.md)'s
   `0.0.0` entry for the history.
 
