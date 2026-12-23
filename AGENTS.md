@@ -4,7 +4,7 @@
 dispatched through a service-worker-style `addEventListener("fetch", ...)`
 API. Single package, Node >= 26, `node --test` for tests, ships source (no
 build step). It owns its own server loop end to end — the only external
-`@johnhenry` dependency is `@johnhenry/leserve/node-request`'s
+`@johnhenry` dependency is `@johnhenry/webwire/to-web-request`'s
 `toWebRequest()`; see [Family](README.md#family) before assuming any other
 sibling-package interop exists.
 
@@ -35,9 +35,10 @@ floor; match it locally.
   `EventTarget#dispatchEvent()` does **not** propagate a synchronously-thrown
   listener exception to its caller the way `EventEmitter#emit()` does — a
   throwing `"fetch"` listener would crash the process on the next tick
-  instead of producing a clean 500, if it weren't for the wrapping `start()`
-  does at `addEventListener("fetch", ...)` registration time to catch and
-  re-surface synchronous throws. Any change to event dispatch has to
+  instead of producing a clean 500, if it weren't for the wrapping done
+  at `addEventListener("fetch", ...)` registration time to catch and
+  re-surface synchronous throws (`"websocket"` listeners are wrapped the same
+  way). Any change to event dispatch has to
   preserve that wrapping, or fetch-handler exceptions stop producing 500s
   and start crashing the process. See CHANGELOG's `0.1.0` entry.
 - **`request.url`/`.host` is built from the unvalidated, client-supplied
@@ -47,8 +48,8 @@ floor; match it locally.
   "fix" it by adding validation without updating that section, and don't
   treat `request.url` as trustworthy in new code without a reverse-proxy
   assumption stated explicitly.
-- **`leserve/node-request` is a real, non-optional dependency, not a
-  `file:` path.** Unlike `servable`'s peer dependency on `leserve`, this
+- **`webwire/to-web-request` is a real, non-optional dependency, not a
+  `file:` path.** (`leserve` is a dev dependency, for the tests' `genport`.) This
   package genuinely can't function without it — don't "simplify" it away
   or make it optional without replacing what `toWebRequest()` provides.
 

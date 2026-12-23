@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 // Import `fetch` from the same `undici` version as `Agent` below. Node's
 // global `fetch` is backed by whatever undici is bundled with the running
 // Node version; passing an `Agent` from a *different* undici version as its
@@ -79,6 +80,39 @@ const sendRaw = (port, rawRequest) => {
 };
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Run a module script in a child process and return the JSON it prints. Used
+ * for failures that used to take the whole process down (or hang it), so a
+ * regression fails one test instead of killing the test runner.
+ */
+const runIsolated = async (body) => {
+  const controlsUrl = JSON.stringify(new URL("./controls.mjs", import.meta.url).href);
+  const script = `
+    import net from "node:net";
+    import WebSocket from "ws";
+    import { start, stop, route, addEventListener, removeEventListener } from ${controlsUrl};
+    const errors = [];
+    addEventListener("error", ({ message }) => errors.push(message));
+    const done = (result) => {
+      process.stdout.write(JSON.stringify({ ...result, errors }));
+      process.exit(0);
+    };
+    const open = (port) => new Promise((resolve, reject) => {
+      const ws = new WebSocket(\`ws://localhost:\${port}\`);
+      ws.once("open", () => resolve(ws));
+      ws.once("error", reject);
+    });
+    const closed = (ws) => new Promise((resolve) => ws.once("close", resolve));
+    ${body}
+  `;
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    { cwd: fileURLToPath(new URL(".", import.meta.url)), timeout: 10000 }
+  );
+  return JSON.parse(stdout);
+};
 
 const sseHandler = (event) => {
   if (event.request.url.endsWith("/sse")) {
@@ -644,5 +678,159 @@ VyyNz/1TUWii+PL9b9yswag=
       removeEventListener("fetch", brokenStreamHandler);
       await stop(server);
     }
+  });
+
+  await test("a WebSocket upgrade with an unparseable Host is closed without crashing the process", async () => {
+    const result = await runIsolated(`
+      let dispatched = 0;
+      addEventListener("websocket", () => dispatched++);
+      const server = await start({ port: 0 });
+      const socket = net.connect(server.port, "localhost", () => {
+        socket.write([
+          "GET / HTTP/1.1",
+          "Host: not a host",
+          "Connection: Upgrade",
+          "Upgrade: websocket",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          "", "",
+        ].join("\\r\\n"));
+      });
+      await new Promise((resolve) => socket.once("data", resolve));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      socket.destroy();
+      const after = await fetch(\`http://localhost:\${server.port}/\`);
+      done({ dispatched, status: after.status });
+    `);
+    assert.equal(result.dispatched, 0);
+    assert.equal(result.status, 404);
+    assert.equal(result.errors.length, 1);
+  });
+
+  await test("a WebSocket protocol error is reported as an 'error' event, not a crash", async () => {
+    const result = await runIsolated(`
+      addEventListener("websocket", ({ socket }) => {
+        setTimeout(() => {
+          socket.emit("error", new Error("protocol error"));
+          socket.send("still running");
+        }, 10);
+      });
+      const server = await start({ port: 0 });
+      const ws = await open(server.port);
+      const reply = await new Promise((resolve) => ws.once("message", (data) => resolve(String(data))));
+      done({ reply });
+    `);
+    assert.equal(result.reply, "still running");
+    assert.deepEqual(result.errors, ["protocol error"]);
+  });
+
+  await test("a handler that produces something other than a Response gets a 500, not a crash", async () => {
+    const result = await runIsolated(`
+      route("GET", "/route", () => "a string");
+      route("GET", "/error-response", () => Response.error());
+      route("GET", "/used", async () => {
+        const response = new Response("body");
+        response.body.getReader();
+        return response;
+      });
+      addEventListener("fetch", (event) => event.respondWith("a string"));
+      const server = await start({ port: 0 });
+      const statuses = [];
+      for (const path of ["route", "error-response", "used", "respond-with"]) {
+        statuses.push((await fetch(\`http://localhost:\${server.port}/\` + path)).status);
+      }
+      done({ statuses });
+    `);
+    assert.deepEqual(result.statuses, [500, 500, 500, 500]);
+    assert.equal(result.errors.length, 4);
+  });
+
+  await test("start() rejects when the port is already in use", async () => {
+    const result = await runIsolated(`
+      const first = await start({ port: 0 });
+      const code = await start({ port: first.port }).then(
+        () => "resolved",
+        (error) => error.code
+      );
+      const after = await fetch(\`http://localhost:\${first.port}/\`);
+      done({ code, status: after.status });
+    `);
+    assert.equal(result.code, "EADDRINUSE");
+    assert.equal(result.status, 404);
+  });
+
+  await test("an object 'fetch' listener that throws or rejects gets a 500, not a crash", async () => {
+    const result = await runIsolated(`
+      const sync = { handleEvent() { throw new Error("sync"); } };
+      const later = { message: "async", async handleEvent() { throw new Error(this.message); } };
+      const server = await start({ port: 0 });
+      const statuses = [];
+      for (const listener of [sync, later]) {
+        addEventListener("fetch", listener);
+        statuses.push((await fetch(\`http://localhost:\${server.port}/\`)).status);
+        removeEventListener("fetch", listener);
+      }
+      statuses.push((await fetch(\`http://localhost:\${server.port}/\`)).status);
+      done({ statuses });
+    `);
+    assert.deepEqual(result.statuses, [500, 500, 404]);
+    assert.deepEqual(result.errors, ["sync", "async"]);
+  });
+
+  await test("a 'websocket' listener that throws or rejects closes that socket with 1011, not the process", async () => {
+    const result = await runIsolated(`
+      const listeners = [
+        () => { throw new Error("sync"); },
+        { async handleEvent() { throw new Error("async"); } },
+      ];
+      const server = await start({ port: 0 });
+      const codes = [];
+      for (const listener of listeners) {
+        addEventListener("websocket", listener);
+        const ws = new WebSocket(\`ws://localhost:\${server.port}\`);
+        codes.push(await closed(ws));
+        removeEventListener("websocket", listener);
+      }
+      done({ codes });
+    `);
+    assert.deepEqual(result.codes, [1011, 1011]);
+    assert.deepEqual(result.errors, ["sync", "async"]);
+  });
+
+  await test("start() resolves a usable url for an IPv6 address", async (t) => {
+    let server;
+    try {
+      server = await start({ port: 0, hostname: "::1" });
+    } catch {
+      return t.skip("no IPv6 loopback");
+    }
+    try {
+      assert.equal(server.url, `http://[::1]:${server.port}/`);
+      await assert.doesNotReject(fetch(server.url));
+    } finally {
+      await stop(server);
+    }
+  });
+
+  await test("stop() closes open WebSockets instead of waiting for them", async () => {
+    const result = await runIsolated(`
+      const server = await start({ port: 0 });
+      const ws = await open(server.port);
+      const code = closed(ws);
+      await stop(server);
+      done({ code: await code });
+    `);
+    assert.equal(result.code, 1001);
+  });
+
+  await test("stop() resolves even if a WebSocket peer never answers the close", async () => {
+    const result = await runIsolated(`
+      const server = await start({ port: 0 });
+      const ws = await open(server.port);
+      ws.pause();
+      await stop(server);
+      done({ stopped: true });
+    `);
+    assert.equal(result.stopped, true);
   });
 });
