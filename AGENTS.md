@@ -67,7 +67,10 @@ A change is done when all of the following hold, not just when tests pass:
 
 ## Releases
 
-Bump `version` in `package.json` in a PR, add the `CHANGELOG.md` entry, merge,
-then `gh release create v<version>` — the release event triggers
-`.github/workflows/publish.yml`, which is idempotent (skips if the version is
-already on npm).
+`main` is the release branch. Bump `version` in `package.json` and add the
+`CHANGELOG.md` entry in a PR; merging it releases.
+`.github/workflows/publish.yml` runs on every push to `main` (and manually via
+`workflow_dispatch`): it gates on `npm test`, then publishes if that version is
+not on npm yet, and does nothing otherwise. After publishing, the workflow
+creates the `v<version>` tag and the GitHub Release itself; do not push a tag
+or run `gh release create` by hand -- nothing listens for either.
